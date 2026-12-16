@@ -96,6 +96,9 @@ class calculate_taxes_and_totals:
 		self.determine_exclusive_rate()
 		# rate bands of item tax templates apply to the rate without tax
 		if self.validate_item_tax_template():
+			# PR-Foundry fork patch (framework#450): a line whose new template takes no
+			# included tax keeps no stale net from the old one.
+			self._restart_net_from_rate()
 			self.update_item_tax_map()
 			self.determine_exclusive_rate()
 		self.apply_mapped_additional_discount()
@@ -115,7 +118,7 @@ class calculate_taxes_and_totals:
 
 		changed = False
 		for item in self.doc.items:
-			if item.item_code and item.get("item_tax_template"):
+			if item.item_code:
 				item_doc = frappe.get_cached_doc("Item", item.item_code)
 				ctx = frappe._dict(
 					{
@@ -143,24 +146,141 @@ class calculate_taxes_and_totals:
 					# No validation if no taxes in item or item group
 					continue
 
-				taxes = _get_item_tax_template(ctx, item_taxes + item_group_taxes, for_validate=True)
+				# PR-Foundry fork patch (framework#450): set_missing_item_details bands a new
+				# line at a net of 0, so a line still without a template is banded here.
+				if not item.get("item_tax_template"):
+					if any(flt(tax.maximum_net_rate) for tax in item_taxes + item_group_taxes):
+						template = self._band_template(item, item_doc, ctx, item_taxes + item_group_taxes)
+						if template:
+							item.item_tax_template = template
+							changed = True
+					continue
 
-				if taxes:
-					if item.item_tax_template not in taxes:
-						item.item_tax_template = get_item_tax_template(ctx, item_doc)
-						changed = True
-						frappe.msgprint(
-							_(
-								"Row {0}: Item Tax template for {1} updated as per validity and rate applied"
-							).format(item.idx, frappe.bold(item.item_code))
-						)
+				template = self._band_template(item, item_doc, ctx, item_taxes + item_group_taxes)
 
-						# For correct tax_amount calculation re-computation is required
-						if self.discount_amount_applied and self.doc.apply_discount_on == "Grand Total":
-							self.need_recomputation = True
+				if template and template != item.item_tax_template:
+					item.item_tax_template = template
+					changed = True
+					frappe.msgprint(
+						_(
+							"Row {0}: Item Tax template for {1} updated as per validity and rate applied"
+						).format(item.idx, frappe.bold(item.item_code))
+					)
+
+					# For correct tax_amount calculation re-computation is required
+					if self.discount_amount_applied and self.doc.apply_discount_on == "Grand Total":
+						self.need_recomputation = True
 
 		self.validate_item_tax_templates_are_usable()
 		return changed
+
+	def _band_template(self, item, item_doc, ctx, taxes):
+		"""PR-Foundry fork patch (framework#450): the template a line's net-rate band settles on.
+
+		Returns the template to set, or None to keep the line's own. With no tax included in
+		the print rate the net does not depend on the template, so this is upstream's pick.
+		With one included, the net under template T moves with T: keep the line's template
+		if it is valid at its own net, else take the first template the band picks at its
+		own net (upstream's "rate without tax", tested by test_rate_band_uses_rate_without_
+		inclusive_tax), else, when no template is consistent with its own net, the band at
+		the net under the document's own tax rows. Only the first step reads the line's
+		template, and only to keep one that is consistent; the other two depend on the item
+		and the price alone, so a second validation returns what the first set: the band is
+		a fixed point.
+		"""
+		current = item.get("item_tax_template")
+		if not any(cint(tax.included_in_print_rate) for tax in self.doc.get("taxes")):
+			valid = _get_item_tax_template(ctx, taxes, for_validate=True)
+			if valid and current not in valid:
+				return get_item_tax_template(ctx, item_doc)
+			return None
+
+		def at_net(template):
+			base_net_rate = self._band_net_rate(item, template)
+			return frappe._dict(
+				ctx,
+				base_net_rate=base_net_rate,
+				net_rate=flt(base_net_rate / (self.doc.conversion_rate or 1), item.precision("net_rate")),
+			)
+
+		if current and current in _get_item_tax_template(at_net(current), taxes, for_validate=True):
+			return None
+
+		for template in dict.fromkeys(tax.item_tax_template for tax in taxes):
+			if get_item_tax_template(at_net(template), item_doc) == template:
+				return template
+
+		return get_item_tax_template(at_net(None), item_doc)
+
+	def _band_net_rate(self, item, item_tax_template):
+		"""PR-Foundry fork patch (framework#450): the line's base net rate if it carried
+		`item_tax_template`, worked out as determine_exclusive_rate does, scaled by the
+		share of the line a distributed discount has already taken."""
+		billed_qty = self.get_billed_qty(item)
+		if not item.qty or not billed_qty:
+			return flt(item.base_net_rate or item.base_rate)
+
+		net_amount = self._net_amount_under(
+			item, _get_item_tax_map(doc=self.doc, tax_template=item_tax_template, as_json=False)
+		)
+		if self.discount_amount_applied:
+			own = self._net_amount_under(item, self._load_item_tax_rate(item.item_tax_rate))
+			if own:
+				net_amount *= flt(item.net_amount) / own
+
+		net_amount = flt(net_amount, item.precision("net_amount"))
+		net_rate = flt(net_amount / billed_qty, item.precision("net_rate"))
+		return flt(net_rate * self.doc.conversion_rate, item.precision("base_net_rate"))
+
+	def _net_amount_under(self, item, item_tax_map):
+		"""Line amount without the taxes included in the print rate under `item_tax_map`.
+
+		Mirrors determine_exclusive_rate's slope/intercept walk; the per-row fractions it
+		writes for "On Previous Row" charges are restored so the live calculation is untouched."""
+		taxes = self.doc.get("taxes")
+		fields = (
+			"tax_fraction_for_current_item",
+			"inclusive_amount_per_qty",
+			"grand_total_fraction_for_current_item",
+			"grand_total_amount_per_qty",
+		)
+		saved = [{field: tax.get(field) for field in fields} for tax in taxes]
+		slope = intercept = 0
+		try:
+			for i, tax in enumerate(taxes):
+				fraction, intercept_per_qty = self.get_current_tax_fraction(tax, item_tax_map, item)
+				tax.tax_fraction_for_current_item = fraction
+				tax.inclusive_amount_per_qty = intercept_per_qty
+				prev = (
+					taxes[i - 1]
+					if i
+					else frappe._dict(grand_total_fraction_for_current_item=1, grand_total_amount_per_qty=0)
+				)
+				tax.grand_total_fraction_for_current_item = (
+					prev.grand_total_fraction_for_current_item + fraction
+				)
+				tax.grand_total_amount_per_qty = prev.grand_total_amount_per_qty + intercept_per_qty
+				slope += fraction
+				intercept += intercept_per_qty * flt(item.qty)
+		finally:
+			for tax, values in zip(taxes, saved, strict=True):
+				for field, value in values.items():
+					tax.set(field, value)
+
+		return (flt(item.amount) - intercept) / (1 + slope)
+
+	def _restart_net_from_rate(self):
+		"""PR-Foundry fork patch (framework#450): put each line's net back to its amount, as
+		calculate_item_values does, before determine_exclusive_rate runs again. It leaves the
+		net alone when the line's taxes include nothing, so without this a line moved to a
+		template that zeroes the included tax kept the net its old template gave it."""
+		if self.doc.flags.is_consolidated or self.discount_amount_applied:
+			return
+
+		for item in self.doc.items:
+			item.net_rate = item.rate
+			item.net_amount = item.amount
+			self._set_in_company_currency(item, ["net_rate", "net_amount"])
 
 	def validate_item_tax_templates_are_usable(self):
 		if self.doc.get("_action") not in ("save", "submit") or self.doc.flags.is_consolidated:
