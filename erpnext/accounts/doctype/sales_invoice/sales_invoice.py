@@ -17,7 +17,11 @@ from erpnext.accounts.deferred_revenue import (
 	validate_deferred_revenue_return_cancellation,
 	validate_service_stop_date,
 )
-from erpnext.accounts.doctype.loyalty_program.loyalty_program import validate_loyalty_points
+from erpnext.accounts.doctype.loyalty_program.loyalty_program import (
+	get_loyalty_amount,
+	get_loyalty_program,
+	validate_loyalty_points,
+)
 from erpnext.accounts.doctype.pricing_rule.utils import (
 	update_coupon_code_count,
 	validate_coupon_code,
@@ -111,6 +115,7 @@ class SalesInvoice(SellingController):
 		apply_discount_on: DF.Literal["", "Grand Total", "Net Total"]
 		apply_tds: DF.Check
 		auto_repeat: DF.Link | None
+		base_change_adjustment: DF.Currency
 		base_change_amount: DF.Currency
 		base_discount_amount: DF.Currency
 		base_grand_total: DF.Currency
@@ -123,6 +128,8 @@ class SalesInvoice(SellingController):
 		base_total_taxes_and_charges: DF.Currency
 		base_write_off_amount: DF.Currency
 		cash_bank_account: DF.Link | None
+		change_adjustment: DF.Currency
+		change_adjustment_account: DF.Link | None
 		change_amount: DF.Currency
 		commission_rate: DF.Float
 		company: DF.Link
@@ -312,6 +319,8 @@ class SalesInvoice(SellingController):
 			self.set_onload("apply_tds", tax_withholding_category or tax_withholding_group)
 
 	def validate(self):
+		from erpnext.stock.doctype.putaway_rule.putaway_rule import validate_putaway_capacity
+
 		# Only POS consolidation may mark an invoice as consolidated.
 		if not self.flags.is_consolidated:
 			self.is_consolidated = 0
@@ -319,6 +328,7 @@ class SalesInvoice(SellingController):
 		self.validate_auto_set_posting_time()
 		self.unlink_rate_adjustment_from_orders()
 		self.clear_stale_cash_discount()
+		self.set_loyalty_amount()
 		super().validate()
 
 		self.is_subcontracted()
@@ -342,6 +352,7 @@ class SalesInvoice(SellingController):
 		self.validate_item_cost_centers()
 		self.check_conversion_rate()
 		self.validate_accounts()
+		self.validate_change_adjustment()
 
 		validate_inter_company_party(
 			self.doctype, self.customer, self.company, self.inter_company_invoice_reference
@@ -396,6 +407,9 @@ class SalesInvoice(SellingController):
 		self.validate_against_pick_list_items()
 		self.set_serial_and_batch_bundle_from_pick_list()
 		self.update_packing_list()
+		# a consolidated invoice posts returns the POS already took back
+		if self.update_stock and not self.is_consolidated:
+			validate_putaway_capacity(self)
 		TimesheetBillingService(self).set_billing_hours_and_amount()
 		TimesheetBillingService(self).update_timesheet_billing_for_project()
 		self.set_status()
@@ -414,6 +428,14 @@ class SalesInvoice(SellingController):
 		self.validate_subcontracted_sales_order()
 		self.validate_scio_self_rm_qty()
 		pre_submit_validation(self, check_prev_docstatus=True, check_credit_limit=True)
+
+	def set_loyalty_amount(self):
+		# the totals count the loyalty amount as paid, so it must be set before they run
+		if not (self.redeem_loyalty_points and self.loyalty_points) or self.is_consolidated:
+			return
+
+		if loyalty_program := get_loyalty_program(self):
+			self.loyalty_amount = get_loyalty_amount(loyalty_program, self.loyalty_points)
 
 	def validate_update_stock_for_pick_list_reference(self):
 		if self.update_stock or self.is_return:
@@ -1122,6 +1144,73 @@ class SalesInvoice(SellingController):
 	def validate_account_for_change_amount(self):
 		if flt(self.change_amount) and not self.account_for_change_amount:
 			msgprint(_("Please enter Account for Change Amount"), raise_exception=1)
+
+	def validate_change_adjustment(self):
+		"""Change kept by the store, or extra change given, on a cash POS invoice."""
+		if not flt(self.change_adjustment, self.precision("change_adjustment")):
+			self.change_adjustment = self.base_change_adjustment = 0
+			return
+
+		paid_in_cash = any(d.type == "Cash" and flt(d.amount) for d in self.payments)
+		if not cint(self.is_pos) or cint(self.is_return) or not paid_in_cash:
+			frappe.throw(_("Change Adjustment can only be set on a POS invoice paid in cash."))
+
+		# a consolidated invoice carries the adjustments its POS Invoices were validated with
+		if not self.flags.keep_change_amount:
+			excess_paid = self.get_change_before_adjustment()
+			if excess_paid <= 0:
+				frappe.throw(
+					_("Change Adjustment can only be set when the Paid Amount is more than the Grand Total.")
+				)
+			if flt(self.change_adjustment) > excess_paid:
+				frappe.throw(
+					_(
+						"Change Adjustment cannot be more than {0}, the amount paid over the Grand Total."
+					).format(frappe.bold(excess_paid))
+				)
+
+		if not self.change_adjustment_account and self.pos_profile:
+			self.change_adjustment_account = frappe.get_cached_value(
+				"POS Profile", self.pos_profile, "change_adjustment_account"
+			)
+
+		if not self.change_adjustment_account:
+			msg = _("Please set the Change Adjustment Account.")
+			if self.pos_profile:
+				msg = _("Please set the Change Adjustment Account in POS Profile {0}.").format(
+					get_link_to_form("POS Profile", self.pos_profile)
+				)
+			frappe.throw(msg, title=_("Missing Account"))
+
+		company, is_group, report_type, account_currency, disabled = frappe.get_cached_value(
+			"Account",
+			self.change_adjustment_account,
+			["company", "is_group", "report_type", "account_currency", "disabled"],
+		)
+		if company != self.company or is_group or report_type != "Profit and Loss":
+			frappe.throw(
+				_(
+					"Change Adjustment Account {0} must be a Profit and Loss ledger account of Company {1}."
+				).format(frappe.bold(self.change_adjustment_account), frappe.bold(self.company))
+			)
+
+		# a POS Invoice would only fail at closing, which posts the whole session
+		if disabled:
+			frappe.throw(
+				_("Change Adjustment Account {0} is disabled.").format(
+					frappe.bold(self.change_adjustment_account)
+				)
+			)
+
+		# checked here as well as on posting: a POS Invoice posts nothing until it is consolidated
+		self.validate_account_currency(self.change_adjustment_account, account_currency)
+
+	def get_change_before_adjustment(self) -> float:
+		"""The amount paid over the Grand Total, out of which the change is given."""
+		return flt(
+			flt(self.paid_amount) - (flt(self.rounded_total) or flt(self.grand_total)),
+			self.precision("change_amount"),
+		)
 
 	def validate_debit_note_with_update_stock(self):
 		"""Prevent stock update when Sales Invoice is marked as Debit Note."""

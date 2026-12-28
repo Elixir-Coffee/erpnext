@@ -1082,7 +1082,7 @@ class TestAsset(AssetSetup):
 	def test_partial_asset_sale(self):
 		date = nowdate()
 		purchase_date = add_months(get_first_day(date), -2)
-		depreciation_start_date = add_months(get_last_day(date), -2)
+		depreciation_start_date = get_last_day(add_months(date, -2))
 
 		# create an asset
 		asset = create_asset(
@@ -1135,7 +1135,7 @@ class TestAsset(AssetSetup):
 	def test_asset_splitting_for_non_existing_asset(self):
 		date = nowdate()
 		purchase_date = add_months(get_first_day(date), -2)
-		depreciation_start_date = add_months(get_last_day(date), -2)
+		depreciation_start_date = get_last_day(add_months(date, -2))
 
 		asset_qty = 10
 		asset_rate = 100000.0
@@ -1834,6 +1834,24 @@ class TestDepreciationMethods(AssetSetup):
 
 		self.assertEqual(schedules, expected_schedules)
 
+		mid_month_asset = create_asset(
+			calculate_depreciation=1,
+			available_for_use_date="2030-01-20",
+			purchase_date="2030-01-20",
+			asset_type="Existing Asset",
+			net_purchase_amount=14000,
+			purchase_amount=14000,
+			opening_number_of_booked_depreciations=11,
+			opening_accumulated_depreciation=11000,
+			depreciation_start_date="2030-12-15",
+			total_number_of_depreciations=14,
+			frequency_of_depreciation=1,
+		)
+
+		schedules = get_depr_schedule(mid_month_asset.name, "Draft")
+		self.assertEqual(cstr(schedules[0].schedule_date), "2030-12-15")
+		self.assertEqual(flt(schedules[-1].accumulated_depreciation_amount, 2), 14000.0)
+
 	def test_schedule_for_double_declining_method(self):
 		asset = create_asset(
 			calculate_depreciation=1,
@@ -1847,6 +1865,10 @@ class TestDepreciationMethods(AssetSetup):
 		)
 
 		self.assertEqual(asset.status, "Draft")
+		self.assertEqual(
+			frappe.db.get_value("Asset Finance Book", asset.finance_books[0].name, "rate_of_depreciation"),
+			66.67,
+		)
 
 		expected_schedules = [
 			["2030-12-31", 66670.0, 66670.0],
@@ -1916,6 +1938,31 @@ class TestDepreciationMethods(AssetSetup):
 
 		self.assertEqual(schedules, expected_schedules)
 
+		mid_month_asset = create_asset(
+			calculate_depreciation=1,
+			available_for_use_date="2030-01-01",
+			purchase_date="2030-01-01",
+			net_purchase_amount=93000,
+			purchase_amount=93000,
+			depreciation_start_date="2030-01-15",
+			total_number_of_depreciations=3,
+			frequency_of_depreciation=1,
+		)
+
+		expected_schedules = [
+			["2030-01-15", 15000.0, 15000.0],
+			["2030-02-15", 31000.0, 46000.0],
+			["2030-03-15", 31000.0, 77000.0],
+			["2030-04-01", 16000.0, 93000.0],
+		]
+
+		schedules = [
+			[cstr(d.schedule_date), flt(d.depreciation_amount, 2), flt(d.accumulated_depreciation_amount, 2)]
+			for d in get_depr_schedule(mid_month_asset.name, "Draft")
+		]
+
+		self.assertEqual(schedules, expected_schedules)
+
 	# WDV: Written Down Value method
 	def test_depreciation_entry_for_wdv_without_pro_rata(self):
 		asset = create_asset(
@@ -1929,7 +1976,10 @@ class TestDepreciationMethods(AssetSetup):
 			frequency_of_depreciation=12,
 		)
 
-		self.assertEqual(asset.finance_books[0].rate_of_depreciation, 50.0)
+		self.assertEqual(
+			frappe.db.get_value("Asset Finance Book", asset.finance_books[0].name, "rate_of_depreciation"),
+			50.0,
+		)
 
 		expected_schedules = [
 			["2030-12-31", 50000.0, 50000.0],
@@ -2280,7 +2330,7 @@ class TestDepreciationBasics(AssetSetup):
 
 		self.assertRaises(frappe.ValidationError, asset.save)
 
-	def test_depreciation_start_date_is_before_available_for_use_date(self):
+	def test_depreciation_start_date_against_available_for_use_date(self):
 		asset = create_asset(
 			item_code="Macbook Pro",
 			calculate_depreciation=1,
@@ -2292,6 +2342,13 @@ class TestDepreciationBasics(AssetSetup):
 		)
 
 		self.assertRaises(frappe.ValidationError, asset.save)
+
+		# more than one period after it would stretch the asset's life
+		asset.finance_books[0].depreciation_start_date = "2021-06-30"
+		self.assertRaises(frappe.ValidationError, asset.save)
+
+		asset.finance_books[0].depreciation_start_date = "2020-12-31"
+		asset.save()
 
 	def test_finance_books_are_present_if_calculate_depreciation_is_enabled(self):
 		asset = create_asset(item_code="Macbook Pro", do_not_save=1)
@@ -2686,8 +2743,8 @@ class TestDepreciationBasics(AssetSetup):
 		asset = create_asset(
 			item_code="Macbook Pro",
 			calculate_depreciation=1,
-			purchase_date="2020-01-30",
-			available_for_use_date="2020-01-30",
+			purchase_date="2020-03-01",
+			available_for_use_date="2020-03-01",
 			depreciation_start_date="2020-12-31",
 			frequency_of_depreciation=10,
 			total_number_of_depreciations=3,

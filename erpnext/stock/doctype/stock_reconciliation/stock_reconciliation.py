@@ -98,6 +98,7 @@ class StockReconciliation(StockController):
 		if not self.cost_center:
 			self.cost_center = frappe.get_cached_value("Company", self.company, "cost_center")
 		self.validate_posting_time()
+		self.round_row_qty()
 		self.set_current_serial_and_batch_bundle()
 		self.set_new_serial_and_batch_bundle()
 		SerialBatchValidationService(self).validate_duplicate_serial_and_batch_bundle("items")
@@ -389,7 +390,14 @@ class StockReconciliation(StockController):
 			):
 				if item.batch_no or item.serial_no:
 					item.use_serial_batch_fields = 1
-				elif flt(item.qty):
+				elif flt(item.qty) or (
+					# without a batch, remove_items_with_no_change reads the row as zero stock
+					item_details.has_batch_no
+					and (
+						not item.warehouse
+						or flt(self.get_balance_before_reconciliation(item).get("qty_after_transaction"))
+					)
+				):
 					self.throw_missing_serial_and_batch_bundle(item)
 				else:
 					# validate_serial_and_batch_bundle checks it once unchanged rows are removed
@@ -677,6 +685,16 @@ class StockReconciliation(StockController):
 
 		return False
 
+	def round_row_qty(self):
+		"""Leave a blank qty (the current qty) blank, and a negative one unrounded for validate_data to reject."""
+		for item in self.items:
+			if item.qty in ("", None):
+				continue
+
+			item.qty = flt(item.qty)
+			if item.qty > 0:
+				item.qty = flt(item.qty, item.precision("qty"))
+
 	def set_new_bundle_from_current(self, item):
 		current_doc = frappe.get_doc("Serial and Batch Bundle", item.current_serial_and_batch_bundle)
 		if item.qty in ("", None):
@@ -763,6 +781,12 @@ class StockReconciliation(StockController):
 				bundle_data.qty = abs(bundle_data.qty)
 				self.calculate_difference_amount(item, bundle_data)
 
+				return True
+
+			if item.serial_and_batch_bundle and not item.reconcile_all_serial_batch:
+				# none of the selected serial and batch nos are in stock
+				item.current_qty = item.current_valuation_rate = 0.0
+				self.calculate_difference_amount(item, {"qty": 0.0, "rate": 0.0})
 				return True
 
 			inventory_dimensions_dict = {}
@@ -1034,6 +1058,10 @@ class StockReconciliation(StockController):
 			qty_change[(item.item_code, item.warehouse)] += flt(item.qty) - flt(item.current_qty)
 
 		return [key for key, change in qty_change.items() if abs(change) > 1e-9]
+
+	def get_stock_movements(self) -> list[tuple]:
+		"""(item, warehouse, stock qty) each row adds, negative when it lowers the stock."""
+		return [(row.item_code, row.warehouse, flt(row.qty) - flt(row.current_qty)) for row in self.items]
 
 	def update_stock_ledger(self, allow_negative_stock=False):
 		"""find difference between current and expected entries
@@ -1527,6 +1555,10 @@ class StockReconciliation(StockController):
 				"Serial and Batch Bundle", row.current_serial_and_batch_bundle, "total_qty"
 			)
 			return abs(flt(total_qty, row.precision("current_qty")))
+
+		if row.serial_and_batch_bundle and not row.reconcile_all_serial_batch:
+			# none of the selected serial and batch nos were in stock
+			return 0.0
 
 		previous_sle = self.get_previous_ledger_entry(row)
 		if previous_sle is None:

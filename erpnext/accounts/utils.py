@@ -236,23 +236,22 @@ def get_balance_on(
 
 	if account:
 		acc = frappe.get_doc("Account", account)
-
-	try:
-		get_fiscal_year(date, company=company, verbose=0)[1]
-	except FiscalYearError:
-		if getdate(date) > getdate(nowdate()):
-			# if fiscal year not found and the date is greater than today
-			# get fiscal year for today's date and its corresponding year start date
-			get_fiscal_year(nowdate(), verbose=1)[1]
-		else:
-			# this indicates that it is a date older than any existing fiscal year.
-			# hence, assuming balance as 0.0
-			return 0.0
-
-	if account:
 		report_type = acc.report_type
 	else:
 		report_type = ""
+
+	if report_type != "Balance Sheet":
+		try:
+			get_fiscal_year(date, company=company, verbose=0)[1]
+		except FiscalYearError:
+			if getdate(date) > getdate(nowdate()):
+				# if fiscal year not found and the date is greater than today
+				# get fiscal year for today's date and its corresponding year start date
+				get_fiscal_year(nowdate(), verbose=1)[1]
+			else:
+				# this indicates that it is a date older than any existing fiscal year.
+				# hence, assuming balance as 0.0
+				return 0.0
 
 	if cost_center and report_type == "Profit and Loss":
 		cc = frappe.get_lazy_doc("Cost Center", cost_center)
@@ -2253,11 +2252,16 @@ def get_payment_ledger_entries(gl_entries, cancel=0):
 		for gle in gl_entries:
 			if gle.account in receivable_or_payable_accounts:
 				account_type = get_account_type(gle.account)
+				precision = get_field_precision(
+					frappe.get_meta("GL Entry").get_field("debit"),
+					currency=frappe.get_cached_value("Company", gle.company, "default_currency"),
+				)
+				debit, credit = flt(gle.debit, precision), flt(gle.credit, precision)
 				if account_type == "Receivable":
-					dr_or_cr = gle.debit - gle.credit
+					dr_or_cr = debit - credit
 					dr_or_cr_account_currency = gle.debit_in_account_currency - gle.credit_in_account_currency
 				elif account_type == "Payable":
-					dr_or_cr = gle.credit - gle.debit
+					dr_or_cr = credit - debit
 					dr_or_cr_account_currency = gle.credit_in_account_currency - gle.debit_in_account_currency
 
 				if cancel:

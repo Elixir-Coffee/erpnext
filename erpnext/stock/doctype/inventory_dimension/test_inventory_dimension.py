@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
-from frappe.utils import nowdate, nowtime
+from frappe.utils import add_days, nowdate, nowtime
 
 from erpnext.accounts.default_accounts import STOCK_ADJUSTMENT, get_default_account
 from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
@@ -67,6 +67,49 @@ class TestInventoryDimension(ERPNextTestSuite):
 			}
 		)
 		self.assertRaises(frappe.ValidationError, doc.insert)
+
+	def test_condition_with_invalid_syntax_is_not_saved(self):
+		for fieldname in ("condition", "mandatory_depends_on_backend"):
+			for condition in ("doc.qty > > 0", "(doc.qty > 0"):
+				doc = frappe.get_doc(
+					{
+						"doctype": "Inventory Dimension",
+						"dimension_name": "_Test Invalid Condition",
+						"reference_document": "Store",
+						"apply_to_all_doctypes": 0,
+						"document_type": "Stock Entry Detail",
+						fieldname: condition,
+					}
+				)
+				self.assertRaisesRegex(frappe.ValidationError, "Invalid python code", doc.insert)
+
+			doc.set(fieldname, "doc.qty > 0")
+			doc.validate_conditions()
+
+	def test_condition_is_saved_without_surrounding_spaces(self):
+		doc = frappe.get_doc(
+			{
+				"doctype": "Inventory Dimension",
+				"condition": " doc.qty > 0\n",
+				"mandatory_depends_on_backend": "\tdoc.qty > 0",
+			}
+		)
+		doc.validate_conditions()
+
+		self.assertEqual(doc.condition, "doc.qty > 0")
+		self.assertEqual(doc.mandatory_depends_on_backend, "doc.qty > 0")
+
+	def test_condition_not_in_use_does_not_block_saving(self):
+		doc = frappe.get_doc(
+			{
+				"doctype": "Inventory Dimension",
+				"apply_to_all_doctypes": 1,
+				"reqd": 1,
+				"condition": "doc.qty > > 0",
+				"mandatory_depends_on_backend": "(doc.qty > 0",
+			}
+		)
+		doc.validate_conditions()
 
 	def test_delete_inventory_dimension(self):
 		inv_dim1 = create_inventory_dimension(
@@ -398,6 +441,52 @@ class TestInventoryDimension(ERPNextTestSuite):
 			dimension.reqd = 0
 			dimension.save()
 
+	def test_mandatory_dimension_skipped_on_pos_invoice_without_update_stock(self):
+		create_inventory_dimension(
+			reference_document="Store", dimension_name="Store", apply_to_all_doctypes=1
+		)
+		pos_invoice = frappe.get_doc(
+			{"doctype": "POS Invoice", "update_stock": 0, "items": [{"item_code": "_Test Item", "qty": 1}]}
+		)
+		with patch_mandatory_store_dimension():
+			pos_invoice.validate_inventory_dimension_mandatory()
+
+			pos_invoice.update_stock = 1
+			self.assertRaisesRegex(
+				frappe.ValidationError,
+				"is mandatory for the Inventory Dimension",
+				pos_invoice.validate_inventory_dimension_mandatory,
+			)
+
+	def test_mandatory_dimension_of_fully_rejected_purchase_receipt_row(self):
+		create_inventory_dimension(
+			reference_document="Store", dimension_name="Store", apply_to_all_doctypes=1
+		)
+		purchase_receipt = make_purchase_receipt(
+			qty=0,
+			rejected_qty=5,
+			received_qty=5,
+			rejected_warehouse="_Test Warehouse 1 - _TC",
+			do_not_save=True,
+		)
+		row = purchase_receipt.items[0]
+		with patch_mandatory_store_dimension():
+			self.assertRaisesRegex(
+				frappe.ValidationError,
+				"Rejected Store",
+				purchase_receipt.validate_inventory_dimension_mandatory,
+			)
+
+			row.rejected_store = "Store 1"
+			purchase_receipt.validate_inventory_dimension_mandatory()
+
+			row.qty = 5
+			self.assertRaisesRegex(
+				frappe.ValidationError,
+				"is mandatory for the Inventory Dimension",
+				purchase_receipt.validate_inventory_dimension_mandatory,
+			)
+
 	def test_dimension_condition_limits_rows(self):
 		dimension = frappe._dict(name="Pallet", condition="doc.qty > 100", type_of_transaction="Both")
 		module = "erpnext.stock.doctype.inventory_dimension.inventory_dimension"
@@ -661,6 +750,42 @@ class TestInventoryDimension(ERPNextTestSuite):
 				self.assertEqual(d.store, "Inter Transfer Store 1")
 			else:
 				self.assertEqual(d.store, "Inter Transfer Store 2")
+
+	def test_internal_transfer_receipt_takes_transit_dimension_of_delivery_note(self):
+		from erpnext.stock.doctype.delivery_note.mapper import make_inter_company_purchase_receipt
+
+		create_inventory_dimension(
+			reference_document="Store",
+			type_of_transaction="Outward",
+			dimension_name="Store",
+			apply_to_all_doctypes=1,
+		)
+		data = prepare_data_for_internal_transfer()
+		dn_doc = create_delivery_note(
+			customer=data.customer,
+			company=data.company,
+			warehouse=data.from_warehouse,
+			target_warehouse=data.to_warehouse,
+			qty=5,
+			cost_center=data.cost_center,
+			expense_account=data.expense_account,
+			do_not_submit=True,
+		)
+		dn_doc.items[0].store = "Inter Transfer Store 1"
+		dn_doc.items[0].to_store = "Inter Transfer Store 2"
+		dn_doc.submit()
+
+		pr_doc = make_inter_company_purchase_receipt(dn_doc.name)
+		self.assertEqual(pr_doc.items[0].from_store, "Inter Transfer Store 2")
+
+		pr_doc.items[0].warehouse = data.store_warehouse
+		pr_doc.items[0].store = "Inter Transfer Store 3"
+		pr_doc.submit()
+
+		transit_entry = [
+			d for d in get_voucher_sl_entries(pr_doc.name, ["store", "actual_qty"]) if d.actual_qty < 0
+		]
+		self.assertEqual(transit_entry[0].store, "Inter Transfer Store 2")
 
 	def test_validate_negative_stock_for_inventory_dimension(self):
 		item_code = "Test Negative Inventory Dimension Item"
@@ -1152,6 +1277,148 @@ class TestInventoryDimension(ERPNextTestSuite):
 
 			self.assertEqual(transfer.docstatus, 1)
 
+	def test_cancel_receipt_after_its_dimension_stock_was_issued(self):
+		item_code, warehouse = setup_site_dimension_with_negative_stock_check()
+		receipt = make_stock_entry(
+			item_code=item_code,
+			target=warehouse,
+			qty=10,
+			posting_date=add_days(nowdate(), -5),
+			do_not_submit=True,
+		)
+		receipt.items[0].to_inv_site = "Site 1"
+		receipt.submit()
+
+		other_receipt = make_stock_entry(
+			item_code=item_code,
+			target=warehouse,
+			qty=10,
+			posting_date=add_days(nowdate(), -5),
+			do_not_submit=True,
+		)
+		other_receipt.items[0].to_inv_site = "Site 2"
+		other_receipt.submit()
+
+		issue = make_stock_entry(
+			item_code=item_code,
+			source=warehouse,
+			qty=8,
+			posting_date=add_days(nowdate(), -1),
+			do_not_submit=True,
+		)
+		issue.items[0].inv_site = "Site 1"
+		issue.submit()
+
+		# the warehouse still holds 12, but Site 1 would go to -8
+		frappe.db.savepoint("cancel_receipt")
+		self.assertRaises(InventoryDimensionNegativeStockError, receipt.cancel)
+		frappe.db.rollback(save_point="cancel_receipt")
+
+		other_receipt.cancel()
+		self.assertEqual(other_receipt.docstatus, 2)
+
+	def test_landed_cost_on_receipt_after_its_dimension_stock_was_issued(self):
+		from erpnext.stock.doctype.landed_cost_voucher.test_landed_cost_voucher import (
+			create_landed_cost_voucher,
+		)
+
+		item_code, warehouse = setup_site_dimension_with_negative_stock_check()
+		receipt = make_purchase_receipt(
+			item_code=item_code, warehouse=warehouse, qty=10, rate=100, do_not_submit=True
+		)
+		receipt.items[0].inv_site = "Site 1"
+		receipt.submit()
+
+		issue = make_stock_entry(item_code=item_code, source=warehouse, qty=10, do_not_submit=True)
+		issue.items[0].inv_site = "Site 1"
+		issue.submit()
+
+		create_landed_cost_voucher("Purchase Receipt", receipt.name, receipt.company)
+		self.assertEqual(
+			frappe.db.get_value(
+				"Stock Ledger Entry",
+				{"voucher_no": receipt.name, "is_cancelled": 0},
+				"inv_site",
+			),
+			"Site 1",
+		)
+
+	def test_cancel_opening_stock_after_its_dimension_stock_was_issued(self):
+		from erpnext.stock.doctype.stock_reconciliation.test_stock_reconciliation import (
+			create_stock_reconciliation,
+		)
+
+		item_code, warehouse = setup_site_dimension_with_negative_stock_check()
+		with self.change_settings("Stock Settings", {"allow_negative_stock": 1}):
+			opening = create_stock_reconciliation(
+				item_code=item_code,
+				warehouse=warehouse,
+				qty=10,
+				rate=100,
+				posting_date=add_days(nowdate(), -5),
+				do_not_submit=True,
+			)
+			opening.items[0].inv_site = "Site 1"
+			opening.submit()
+
+			receipt = make_stock_entry(
+				item_code=item_code,
+				target=warehouse,
+				qty=10,
+				posting_date=add_days(nowdate(), -4),
+				do_not_submit=True,
+			)
+			receipt.items[0].to_inv_site = "Site 2"
+			receipt.submit()
+
+			issue = make_stock_entry(
+				item_code=item_code,
+				source=warehouse,
+				qty=8,
+				posting_date=add_days(nowdate(), -1),
+				do_not_submit=True,
+			)
+			issue.items[0].inv_site = "Site 1"
+			issue.submit()
+
+			# the warehouse still holds 12, but Site 1 would go to -8
+			self.assertRaises(InventoryDimensionNegativeStockError, opening.cancel)
+
+	def test_recreate_stock_ledger_of_receipt_after_its_dimension_stock_was_issued(self):
+		item_code, warehouse = setup_site_dimension_with_negative_stock_check()
+		receipt = make_purchase_receipt(
+			item_code=item_code, warehouse=warehouse, qty=10, rate=100, do_not_submit=True
+		)
+		receipt.items[0].inv_site = "Site 1"
+		receipt.submit()
+
+		issue = make_stock_entry(item_code=item_code, source=warehouse, qty=10, do_not_submit=True)
+		issue.items[0].inv_site = "Site 1"
+		issue.submit()
+
+		frappe.get_doc(
+			{
+				"doctype": "Repost Item Valuation",
+				"based_on": "Transaction",
+				"voucher_type": receipt.doctype,
+				"voucher_no": receipt.name,
+				"posting_date": receipt.posting_date,
+				"posting_time": receipt.posting_time,
+				"company": receipt.company,
+				"recreate_stock_ledgers": 1,
+			}
+		).submit()
+
+		self.assertEqual(
+			frappe.db.get_value(
+				"Stock Ledger Entry",
+				{"voucher_no": receipt.name, "is_cancelled": 0},
+				"inv_site",
+			),
+			"Site 1",
+		)
+		self.assertFalse(frappe.flags.recreating_stock_ledger)
+
 	def test_validate_negative_stock_with_multiple_dimension(self):
 		item_code = "Test Negative Multi Inventory Dimension Item"
 		create_item(item_code)
@@ -1235,6 +1502,21 @@ def get_voucher_sl_entries(voucher_no, fields):
 	)
 
 
+def setup_site_dimension_with_negative_stock_check():
+	item_code = "Test Cancel Inventory Dimension Item"
+	create_item(item_code)
+	dimension = create_inventory_dimension(
+		apply_to_all_doctypes=1,
+		dimension_name="Inv Site",
+		reference_document="Inv Site",
+		document_type="Inv Site",
+	)
+	dimension.db_set("validate_negative_stock", 1)
+	frappe.clear_cache(doctype="Inventory Dimension")
+
+	return item_code, create_warehouse("Cancel Dimension Warehouse")
+
+
 def create_inventory_dimension(**args):
 	args = frappe._dict(args)
 
@@ -1248,6 +1530,15 @@ def create_inventory_dimension(**args):
 		doc.insert(ignore_permissions=True)
 
 	return doc
+
+
+def patch_mandatory_store_dimension():
+	dimension = frappe._dict(
+		name="Store", source_fieldname="store", reqd=1, mandatory_depends_on_backend=None
+	)
+	return patch(
+		"erpnext.controllers.stock_controller.get_mandatory_inventory_dimensions", return_value=[dimension]
+	)
 
 
 def prepare_data_for_internal_transfer():

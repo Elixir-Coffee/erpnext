@@ -3,6 +3,7 @@
 
 
 import copy
+import math
 
 import frappe
 from frappe import _
@@ -401,13 +402,13 @@ def save_entries(gl_map, adv_adj, update_outstanding, from_repost=False):
 
 	process_debit_credit_difference(gl_map)
 
-	dimension_filter_map = get_dimension_filter_map()
-	if gl_map:
-		check_freezing_date(gl_map[0]["posting_date"], gl_map[0]["company"], adv_adj)
-		is_opening = any(d.get("is_opening") == "Yes" for d in gl_map)
-		if gl_map[0]["voucher_type"] != "Period Closing Voucher":
-			validate_against_pcv(is_opening, gl_map[0]["posting_date"], gl_map[0]["company"])
+	is_period_closing_voucher = gl_map[0]["voucher_type"] == "Period Closing Voucher"
+	check_freezing_date(gl_map[0]["posting_date"], gl_map[0]["company"], adv_adj)
+	is_opening = any(d.get("is_opening") == "Yes" for d in gl_map)
+	if not is_period_closing_voucher:
+		validate_against_pcv(is_opening, gl_map[0]["posting_date"], gl_map[0]["company"])
 
+	dimension_filter_map = {} if is_period_closing_voucher else get_dimension_filter_map()
 	for entry in gl_map:
 		validate_allowed_dimensions(entry, dimension_filter_map)
 		make_entry(entry, adv_adj, update_outstanding, from_repost)
@@ -468,14 +469,12 @@ def process_debit_credit_difference(gl_map):
 
 
 def get_debit_credit_difference(gl_map, precision):
-	debit_credit_diff = 0.0
 	trx_cur_debit_credit_diff = 0
 	transaction_precision = 0
 
 	for entry in gl_map:
 		entry.debit = flt(entry.debit, precision)
 		entry.credit = flt(entry.credit, precision)
-		debit_credit_diff += entry.debit - entry.credit
 
 		entry_precision = get_transaction_currency_precision(entry, precision)
 		transaction_precision = max(transaction_precision, entry_precision)
@@ -485,7 +484,7 @@ def get_debit_credit_difference(gl_map, precision):
 			entry.debit_in_transaction_currency - entry.credit_in_transaction_currency
 		)
 
-	debit_credit_diff = flt(debit_credit_diff, precision)
+	debit_credit_diff = flt(math.fsum(entry.debit - entry.credit for entry in gl_map), precision)
 	trx_cur_debit_credit_diff = flt(trx_cur_debit_credit_diff, transaction_precision)
 
 	return debit_credit_diff, trx_cur_debit_credit_diff

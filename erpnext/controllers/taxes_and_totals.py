@@ -221,8 +221,8 @@ class calculate_taxes_and_totals:
 
 	def calculate_item_rate(self, item):
 		# An item no rule applied to may still hold "[]", which must not override the rate typed in
-		applied_rules = get_applied_pricing_rules(item.pricing_rules)
-		has_pricing_rules = bool(applied_rules) and not self.doc.ignore_pricing_rule
+		applied_rules = self.get_rules_to_apply(item)
+		has_pricing_rules = bool(applied_rules)
 
 		# pricing rules apply on the price list rate, as on the invoices and receipts made from this order
 		base_rate = (
@@ -239,8 +239,7 @@ class calculate_taxes_and_totals:
 		if has_pricing_rules:
 			remove_margin(item)
 
-			for d in applied_rules:
-				pricing_rule = frappe.get_cached_doc("Pricing Rule", d)
+			for pricing_rule in applied_rules:
 				apply_pricing_rule_margin(pricing_rule, item, self.doc)
 
 		item.rate_with_margin = get_rate_with_margin(item, base_rate)
@@ -272,6 +271,16 @@ class calculate_taxes_and_totals:
 		item.discount_amount = flt(item.rate_with_margin - item.rate, item.precision("discount_amount"))
 		item.discount_percentage = 0
 		remove_margin(item)
+
+	def get_rules_to_apply(self, item):
+		if self.doc.ignore_pricing_rule:
+			return []
+
+		rules = [
+			frappe.get_cached_doc("Pricing Rule", d) for d in get_applied_pricing_rules(item.pricing_rules)
+		]
+		# a validate-only rule checks the row on save and never changes it
+		return [rule for rule in rules if not rule.validate_applied_rule]
 
 	def calculate_item_values(self):
 		if self.doc.flags.is_consolidated or self.discount_amount_applied:
@@ -1686,6 +1695,10 @@ class calculate_taxes_and_totals:
 
 			self.doc.total_advance = flt(total_allocated_amount, self.doc.precision("total_advance"))
 
+			# auto write-off is recalculated below, so its saved value must not shrink the limit
+			if self.doc.get("write_off_outstanding_amount_automatically"):
+				self.doc.write_off_amount = 0
+
 			grand_total = self.doc.rounded_total or self.doc.grand_total
 
 			if self.doc.party_account_currency == self.doc.currency:
@@ -1702,15 +1715,12 @@ class calculate_taxes_and_totals:
 					- base_write_off_amount
 				)
 
-			if invoice_total > 0 and self.doc.total_advance > invoice_total:
+			if invoice_total >= 0 and self.doc.total_advance > invoice_total:
 				frappe.throw(
 					_("Advance amount cannot be greater than {0} {1}").format(
 						self.doc.party_account_currency, invoice_total
 					)
 				)
-
-			if self.doc.get("write_off_outstanding_amount_automatically"):
-				self.doc.write_off_amount = 0
 
 			self.calculate_outstanding_amount()
 			self.calculate_write_off_amount()
@@ -1775,13 +1785,17 @@ class calculate_taxes_and_totals:
 
 			self.doc.round_floats_in(self.doc, ["paid_amount"])
 			change_amount = 0
+			change_adjustment = 0
 
 			if self.doc.doctype == "Sales Invoice" and not self.doc.get("is_return"):
 				self.calculate_change_amount()
-				change_amount = (
-					self.doc.change_amount
-					if self.doc.party_account_currency == self.doc.currency
-					else self.doc.base_change_amount
+				in_party_currency = self.doc.party_account_currency == self.doc.currency
+				change_amount = self.doc.change_amount if in_party_currency else self.doc.base_change_amount
+				# the part of the payment the store kept instead of handing it back as change
+				change_adjustment = (
+					self.doc.get("change_adjustment")
+					if in_party_currency
+					else self.doc.get("base_change_adjustment")
 				)
 
 			paid_amount = (
@@ -1791,7 +1805,7 @@ class calculate_taxes_and_totals:
 			)
 
 			self.doc.outstanding_amount = flt(
-				total_amount_to_pay - flt(paid_amount) + flt(change_amount),
+				total_amount_to_pay - flt(paid_amount) + flt(change_amount) + flt(change_adjustment),
 				self.doc.precision("outstanding_amount"),
 			)
 
@@ -1834,6 +1848,7 @@ class calculate_taxes_and_totals:
 		self.doc.base_change_amount = 0.0
 		grand_total = self.doc.rounded_total or self.doc.grand_total
 		base_grand_total = self.doc.base_rounded_total or self.doc.base_grand_total
+		change_adjustment, base_change_adjustment = self.get_change_adjustment()
 
 		if (
 			self.doc.doctype == "Sales Invoice"
@@ -1842,12 +1857,25 @@ class calculate_taxes_and_totals:
 			and any(d.type == "Cash" for d in self.doc.payments)
 		):
 			self.doc.change_amount = flt(
-				self.doc.paid_amount - grand_total, self.doc.precision("change_amount")
+				self.doc.paid_amount - grand_total - change_adjustment, self.doc.precision("change_amount")
 			)
 
 			self.doc.base_change_amount = flt(
-				self.doc.base_paid_amount - base_grand_total, self.doc.precision("base_change_amount")
+				self.doc.base_paid_amount - base_grand_total - base_change_adjustment,
+				self.doc.precision("base_change_amount"),
 			)
+
+	def get_change_adjustment(self) -> tuple[float, float]:
+		"""Change kept by the store (positive) or extra change given (negative), in both currencies."""
+		if not self.doc.meta.has_field("change_adjustment"):
+			return 0.0, 0.0
+
+		self.doc.change_adjustment = flt(self.doc.change_adjustment, self.doc.precision("change_adjustment"))
+		self.doc.base_change_adjustment = flt(
+			self.doc.change_adjustment * self.doc.conversion_rate,
+			self.doc.precision("base_change_adjustment"),
+		)
+		return self.doc.change_adjustment, self.doc.base_change_adjustment
 
 	def calculate_write_off_amount(self):
 		if self.doc.get("write_off_outstanding_amount_automatically"):
@@ -2074,6 +2102,8 @@ def process_item_wise_tax_details(doc):
 		docs.append(tax_details)
 
 	bulk_insert("Item Wise Tax Detail", docs)
+	for d in docs:
+		d.set("__islocal", False)
 	doc.update_item_wise_tax_details = False
 
 

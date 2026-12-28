@@ -5,6 +5,7 @@ from functools import cached_property
 
 import frappe
 from frappe import _
+from frappe.query_builder.functions import Sum
 from frappe.utils import cint, cstr, flt, get_link_to_form
 
 import erpnext
@@ -53,6 +54,7 @@ class SalesInvoiceGLComposer(BaseGLComposer):
 
 		self.make_loyalty_point_redemption_gle(gl_entries)
 		self.make_pos_gl_entries(gl_entries)
+		self.make_change_adjustment_gl_entries(gl_entries)
 
 		self.make_write_off_gl_entry(gl_entries)
 		self.make_gle_for_rounding_adjustment(gl_entries)
@@ -62,6 +64,10 @@ class SalesInvoiceGLComposer(BaseGLComposer):
 
 	def make_precision_loss_gl_entry(self, gl_entries):
 		doc = self.doc
+		# without taxes, base grand total is the summed base net total and already holds the loss
+		if not doc.total_taxes_and_charges:
+			return
+
 		precision_loss = doc.get("base_net_total") - flt(
 			doc.get("net_total") * doc.conversion_rate, doc.precision("net_total")
 		)
@@ -120,7 +126,10 @@ class SalesInvoiceGLComposer(BaseGLComposer):
 	def _append_item_discount_gl_entries(self, item, gl_entries) -> None:
 		doc = self.doc
 		discount_amount = item.discount_amount * item.qty
-		income_account = self.get_item_income_account(item)
+		# Deferred revenue recognises only the net amount, so the discount is offset in income directly
+		income_account = item.income_account
+		if self.reverses_discount_in_deferred_revenue(item):
+			income_account = item.deferred_revenue_account
 
 		account_currency = get_account_currency(item.discount_account)
 		gl_entries.append(
@@ -381,30 +390,43 @@ class SalesInvoiceGLComposer(BaseGLComposer):
 		income_account = self.get_item_income_account(item)
 
 		amount, base_amount = tax_service.get_amount_and_base_amount(item, enable_discount_accounting)
+		entries = [(income_account, amount, base_amount)]
+		if (
+			item.enable_deferred_revenue
+			and income_account == item.deferred_revenue_account
+			and flt(base_amount) != flt(item.base_net_amount)
+			and not self.reverses_discount_in_deferred_revenue(item)
+		):
+			# Deferred revenue recognises only the net amount, so the discount added back is booked as income
+			entries = [
+				(income_account, item.net_amount, item.base_net_amount),
+				(item.income_account, amount - item.net_amount, base_amount - item.base_net_amount),
+			]
 
-		account_currency = get_account_currency(income_account)
-		gl_entries.append(
-			self.get_gl_dict(
-				{
-					"account": income_account,
-					"voucher_detail_no": item.name
-					if doc.is_return and item.enable_deferred_revenue
-					else None,
-					"against": doc.customer,
-					"credit": flt(base_amount, item.precision("base_net_amount")),
-					"credit_in_account_currency": self._get_amount_in_account_currency(
-						account_currency,
-						flt(base_amount, item.precision("base_net_amount")),
-						flt(amount, item.precision("net_amount")),
-					),
-					"credit_in_transaction_currency": flt(amount, item.precision("net_amount")),
-					"cost_center": item.cost_center,
-					"project": item.project or doc.project,
-				},
-				account_currency,
-				item=item,
+		for account, amount, base_amount in entries:
+			account_currency = get_account_currency(account)
+			gl_entries.append(
+				self.get_gl_dict(
+					{
+						"account": account,
+						"voucher_detail_no": item.name
+						if doc.is_return and item.enable_deferred_revenue
+						else None,
+						"against": doc.customer,
+						"credit": flt(base_amount, item.precision("base_net_amount")),
+						"credit_in_account_currency": self._get_amount_in_account_currency(
+							account_currency,
+							flt(base_amount, item.precision("base_net_amount")),
+							flt(amount, item.precision("net_amount")),
+						),
+						"credit_in_transaction_currency": flt(amount, item.precision("net_amount")),
+						"cost_center": item.cost_center,
+						"project": item.project or doc.project,
+					},
+					account_currency,
+					item=item,
+				)
 			)
-		)
 
 	def get_item_income_account(self, item):
 		if not item.enable_deferred_revenue:
@@ -417,6 +439,43 @@ class SalesInvoiceGLComposer(BaseGLComposer):
 		if item.name in self.deferred_return_items:
 			return item.deferred_revenue_account
 		return item.income_account
+
+	def reverses_discount_in_deferred_revenue(self, item) -> bool:
+		"""A return reverses the discount on the deferred revenue account when its original invoice
+		booked the discount there, as invoices did before the discount went to the income account."""
+		return (
+			self.doc.is_return
+			and self.get_item_income_account(item) == item.deferred_revenue_account
+			and item.deferred_revenue_account in self.deferred_accounts_with_discount
+		)
+
+	@cached_property
+	def deferred_accounts_with_discount(self):
+		"""Deferred revenue accounts the original invoice credited with more than its net amounts."""
+		invoice = frappe.get_cached_doc("Sales Invoice", self.doc.return_against)
+		net_amounts = {}
+		for item in invoice.items:
+			if item.enable_deferred_revenue:
+				account = item.deferred_revenue_account
+				net_amounts[account] = net_amounts.get(account, 0) + flt(item.base_net_amount)
+		if not net_amounts:
+			return set()
+
+		gle = frappe.qb.DocType("GL Entry")
+		credits = (
+			frappe.qb.from_(gle)
+			.select(gle.account, Sum(gle.credit - gle.debit))
+			.where(
+				(gle.voucher_type == "Sales Invoice")
+				& (gle.voucher_no == invoice.name)
+				& (gle.is_cancelled == 0)
+				& (gle.account.isin(list(net_amounts)))
+			)
+			.groupby(gle.account)
+			.run()
+		)
+		precision = invoice.items[0].precision("base_net_amount")
+		return {account for account, credit in credits if flt(credit - net_amounts[account], precision) > 0}
 
 	@cached_property
 	def deferred_return_items(self):
@@ -630,6 +689,55 @@ class SalesInvoiceGLComposer(BaseGLComposer):
 				item=doc,
 			),
 		]
+
+	def make_change_adjustment_gl_entries(self, gl_entries):
+		"""Change kept by the store is a gain, extra change given is a loss."""
+		doc = self.doc
+		amount = flt(doc.get("change_adjustment"), doc.precision("change_adjustment"))
+		if not (cint(doc.is_pos) and amount):
+			return
+
+		base_amount = flt(doc.base_change_adjustment, doc.precision("base_change_adjustment"))
+		account_currency = get_account_currency(doc.change_adjustment_account)
+
+		gl_entries.append(
+			self.get_gl_dict(
+				{
+					"account": doc.debit_to,
+					"party_type": "Customer",
+					"party": doc.customer,
+					"against": doc.change_adjustment_account,
+					"debit": base_amount,
+					"debit_in_account_currency": self._get_amount_in_account_currency(
+						doc.party_account_currency, base_amount, amount
+					),
+					"debit_in_transaction_currency": amount,
+					"against_voucher": doc.name,
+					"against_voucher_type": doc.doctype,
+					"cost_center": doc.cost_center,
+					"project": doc.project,
+				},
+				doc.party_account_currency,
+				item=doc,
+			)
+		)
+		gl_entries.append(
+			self.get_gl_dict(
+				{
+					"account": doc.change_adjustment_account,
+					"against": doc.customer,
+					"credit": base_amount,
+					"credit_in_account_currency": self._get_amount_in_account_currency(
+						account_currency, base_amount, amount
+					),
+					"credit_in_transaction_currency": amount,
+					"cost_center": doc.cost_center
+					or frappe.get_cached_value("Company", doc.company, "cost_center"),
+				},
+				account_currency,
+				item=doc,
+			)
+		)
 
 	def make_write_off_gl_entry(self, gl_entries):
 		doc = self.doc

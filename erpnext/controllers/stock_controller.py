@@ -68,7 +68,6 @@ PARENT_WAREHOUSE_FIELDS = (
 
 class StockController(AccountsController):
 	def validate(self):
-		from erpnext.stock.doctype.putaway_rule.putaway_rule import validate_putaway_capacity
 		from erpnext.stock.services.serial_batch_bundle_service import SerialBatchBundleService
 		from erpnext.stock.services.serial_batch_validation_service import SerialBatchValidationService
 
@@ -91,14 +90,13 @@ class StockController(AccountsController):
 		self.reset_conversion_factor()
 		self.set_rate_of_stock_uom()
 		StockInternalTransferService(self).validate_internal_transfer()
-		validate_putaway_capacity(self)
 		self.validate_inventory_dimension_mandatory()
 
 	def validate_inventory_dimension_mandatory(self):
 		# Done here instead of field-level `reqd`, to skip service rows and never block a cancel.
 		# An invoice without Update Stock moves no stock, so dimensions do not apply to it.
 		if self.docstatus >= 2 or (
-			self.doctype in ("Sales Invoice", "Purchase Invoice") and not self.update_stock
+			self.doctype in ("Sales Invoice", "Purchase Invoice", "POS Invoice") and not self.update_stock
 		):
 			return
 
@@ -107,6 +105,10 @@ class StockController(AccountsController):
 			return
 
 		for table_field in STOCK_ITEM_TABLES:
+			# supplied rows are rebuilt on every save, so the user fills their dimensions before submit
+			if table_field == "supplied_items" and self.docstatus == 0:
+				continue
+
 			if rows := self.get(table_field):
 				self.validate_mandatory_dimensions_in_table(rows)
 
